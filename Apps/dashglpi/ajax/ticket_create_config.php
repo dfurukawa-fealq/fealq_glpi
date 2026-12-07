@@ -75,6 +75,7 @@ function plugin_dashglpi_ticket_create_bridge_handle(): void
         $result = match ($action) {
             'catalog' => Session::callAsSystem(static fn(): array => plugin_dashglpi_ticket_create_catalog($payload)),
             'create' => plugin_dashglpi_admin_bridge_as_actor($payload, 'plugin_dashglpi_ticket_create_submit'),
+            'convert_kanban_task' => plugin_dashglpi_ticket_create_from_kanban($payload),
             default => throw new RuntimeException('Acao invalida para abertura de chamado.'),
         };
 
@@ -154,7 +155,15 @@ function plugin_dashglpi_ticket_create_submit(array $payload): array
     $externalId = 'dashglpi:' . $actorId . ':' . $requestId;
 
     return plugin_dashglpi_admin_bridge_with_ticket_idempotency($externalId, static function () use ($payload, $requesterId, $externalId): array {
+        $result = plugin_dashglpi_ticket_create_add($payload, $requesterId, $externalId);
+        $result['notification_queued'] = plugin_dashglpi_admin_bridge_ensure_ticket_notification($result['ticket']['id']);
+        plugin_dashglpi_ticket_create_log_sla_warnings($result['ticket']['id'], $result['sla']);
+        return $result;
+    });
+}
 
+function plugin_dashglpi_ticket_create_add(array $payload, int $requesterId, string $externalId, ?array $kanbanOwners = null): array
+{
     plugin_dashglpi_admin_bridge_require_item(User::class, $requesterId, 'Solicitante do chamado nao encontrado.');
 
     $entitiesId = max(0, (int) ($payload['entities_id'] ?? 0));
@@ -166,7 +175,12 @@ function plugin_dashglpi_ticket_create_submit(array $payload): array
     $priority = Ticket::computePriority($urgency, $impact);
     $sla = plugin_dashglpi_ticket_create_sla_resolution($entitiesId, $priority);
     $categoryId = max(0, (int) ($payload['itilcategories_id'] ?? 0));
-    $title = plugin_dashglpi_admin_bridge_name((string) ($payload['name'] ?? ''), 'Informe o titulo do chamado.');
+    $title = (string) ($payload['name'] ?? '');
+    if ($kanbanOwners === null) {
+        $title = plugin_dashglpi_admin_bridge_name($title, 'Informe o titulo do chamado.');
+    } elseif (trim($title) === '') {
+        throw new RuntimeException('Preencha e salve o título da tarefa antes de converter.', 422);
+    }
     $content = trim((string) ($payload['content'] ?? ''));
     if ($content === '') {
         throw new RuntimeException('Informe a descricao do chamado.');
@@ -199,16 +213,23 @@ function plugin_dashglpi_ticket_create_submit(array $payload): array
         'externalid' => $externalId,
     ];
     plugin_dashglpi_ticket_create_apply_sla($ticketInput, $sla);
-    plugin_dashglpi_admin_bridge_attach_uploaded_files($ticketInput, 'attachments');
 
     $ticket = new Ticket();
+    if ($kanbanOwners === null) {
+        plugin_dashglpi_admin_bridge_attach_uploaded_files($ticketInput, 'attachments');
+    } else {
+        // A notificação da conversão só é emitida depois de arquivar o card e confirmar a transação.
+        $ticketInput['_disablenotif'] = true;
+        $ticketInput['_actors']['assign'] = array_map(static fn(int $id): array => [
+            'itemtype' => User::class,
+            'items_id' => $id,
+            'use_notification' => 1,
+        ], $kanbanOwners);
+    }
     $ticketId = (int) $ticket->add($ticketInput);
     if ($ticketId <= 0) {
         throw new RuntimeException(plugin_dashglpi_ticket_create_last_message('Falha ao registrar chamado.'));
     }
-    $notificationQueued = plugin_dashglpi_admin_bridge_ensure_ticket_notification($ticketId);
-    plugin_dashglpi_ticket_create_log_sla_warnings($ticketId, $sla);
-
     return [
         'ticket' => [
             'id' => $ticketId,
@@ -223,9 +244,139 @@ function plugin_dashglpi_ticket_create_submit(array $payload): array
         ],
         'sla' => $sla,
         'message' => plugin_dashglpi_ticket_create_success_message($sla),
-        'notification_queued' => $notificationQueued,
     ];
-    });
+}
+
+function plugin_dashglpi_ticket_create_from_kanban(array $payload): array
+{
+    global $DB;
+
+    require_once __DIR__ . '/../inc/kanban_tasks.php';
+    require_once __DIR__ . '/../inc/ticket_attendance_bridge.php';
+
+    $taskId = (int) ($payload['task_id'] ?? 0);
+    $revision = (int) ($payload['revision'] ?? 0);
+    if ($taskId <= 0 || $revision <= 0) {
+        throw new RuntimeException('Tarefa ou revisão inválida.', 400);
+    }
+
+    $DB->beginTransaction();
+    $committed = false;
+    try {
+        $statement = $DB->prepare('SELECT * FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` WHERE id = ? FOR UPDATE');
+        $statement->bind_param('i', $taskId);
+        $statement->execute();
+        $task = $statement->get_result()->fetch_assoc();
+        $statement->close();
+
+        if (!$task || (int) $task['entities_id'] !== (int) ($payload['entities_id'] ?? -1)) {
+            throw new RuntimeException('Tarefa alterada ou indisponível. Reabra o card para tentar novamente.', 409);
+        }
+        if (!empty($task['converted_tickets_id'])) {
+            $result = dashglpi_attendance_as_actor(
+                ['ticket_id' => (int) $task['converted_tickets_id'], 'actor' => $payload['actor'] ?? []],
+                static fn(array $input, Ticket $ticket): array => [
+                    'ticket' => ['id' => (int) $ticket->getID()],
+                    'idempotent_replay' => true,
+                ]
+            );
+            $DB->commit();
+            return $result;
+        }
+        if ($task['is_deleted'] || (int) $task['revision'] !== $revision) {
+            throw new RuntimeException('A tarefa foi alterada. Reabra o card para converter a versão atual.', 409);
+        }
+        if ($task['is_private']) {
+            throw new RuntimeException('Desmarque “Privada” e salve a tarefa antes de converter.', 422);
+        }
+        if (trim((string) $task['content']) === '') {
+            throw new RuntimeException('Preencha e salve a descrição da tarefa antes de converter.', 422);
+        }
+
+        $ownerIds = [];
+        foreach ($DB->request([
+            'SELECT' => ['users_id'],
+            'FROM' => DASHGLPI_KANBAN_TASK_OWNERS_TABLE,
+            'WHERE' => ['kanban_tasks_id' => $taskId],
+        ]) as $owner) {
+            $ownerIds[] = (int) $owner['users_id'];
+        }
+        if (!$ownerIds && (int) $task['owner_users_id'] > 0) {
+            $ownerIds[] = (int) $task['owner_users_id'];
+        }
+
+        $requesterId = (int) ($payload['actor']['user_id'] ?? 0);
+        $entityId = (int) $task['entities_id'];
+        $level = max(1, min(5, (int) $task['priority']));
+        $ticketPayload = [
+            'actor' => $payload['actor'] ?? [],
+            'requester_id' => $requesterId,
+            'entities_id' => $entityId,
+            'type' => Ticket::DEMAND_TYPE,
+            'name' => (string) $task['name'],
+            'content' => plugin_dashglpi_ticket_create_kanban_content((string) $task['content']),
+            'urgency' => $level,
+            'impact' => $level,
+        ];
+
+        return plugin_dashglpi_admin_bridge_as_actor($ticketPayload, static function (array $ticketPayload) use ($DB, $taskId, $ownerIds, $requesterId, $entityId, &$committed): array {
+            $probe = new Ticket();
+            $probe->getEmpty();
+            $probe->fields['entities_id'] = $entityId;
+            foreach ($ownerIds as $ownerId) {
+                try {
+                    dashglpi_attendance_validate_item(User::class, $ownerId, $probe, true);
+                } catch (RuntimeException $e) {
+                    throw new RuntimeException(sprintf('O responsável #%d não pode ser atribuído nesta entidade. Ajuste os responsáveis do card.', $ownerId), 422, $e);
+                }
+            }
+
+            $result = plugin_dashglpi_ticket_create_add($ticketPayload, $requesterId, 'dashglpi:kanban:' . $taskId, $ownerIds);
+            $ticketId = $result['ticket']['id'];
+            $ticket = new Ticket();
+            if (!$ticket->getFromDB($ticketId) || (int) $ticket->fields['entities_id'] !== $entityId
+                || (int) $ticket->fields['type'] !== Ticket::DEMAND_TYPE) {
+                throw new RuntimeException('O GLPI não manteve a entidade ou o tipo Requisição. Verifique as regras de abertura de chamados.', 422);
+            }
+            $assignedIds = array_map('intval', array_column($ticket->getUsers(CommonITILActor::ASSIGN), 'users_id'));
+            $requesterIds = array_map('intval', array_column($ticket->getUsers(CommonITILActor::REQUESTER), 'users_id'));
+            $unassigned = array_diff($ownerIds, $assignedIds);
+            if ($unassigned) {
+                throw new RuntimeException('O GLPI recusou a atribuição dos responsáveis #' . implode(', #', $unassigned) . '. Ajuste os responsáveis do card.', 422);
+            }
+            if (!in_array($requesterId, $requesterIds, true)) {
+                throw new RuntimeException('O GLPI não manteve o solicitante da conversão. Verifique as regras de abertura de chamados.', 422);
+            }
+            if (!$DB->update(DASHGLPI_KANBAN_TASKS_TABLE, [
+                'is_deleted' => 1,
+                'converted_tickets_id' => $ticketId,
+            ], ['id' => $taskId])) {
+                throw new RuntimeException('Não foi possível arquivar o card no Kanban.');
+            }
+            $DB->commit();
+            $committed = true;
+
+            $result['notification_queued'] = plugin_dashglpi_admin_bridge_ensure_ticket_notification($ticketId);
+            plugin_dashglpi_ticket_create_log_sla_warnings($ticketId, $result['sla']);
+            return $result;
+        }, requireAssignment: $ownerIds !== []);
+    } catch (Throwable $e) {
+        if (!$committed) {
+            $DB->rollBack();
+        }
+        throw $e;
+    }
+}
+
+function plugin_dashglpi_ticket_create_kanban_content(string $content): string
+{
+    $parts = preg_split('~(https?://[^\s<>"\']+)~iu', trim($content), -1, PREG_SPLIT_DELIM_CAPTURE);
+    $html = '';
+    foreach ($parts as $index => $part) {
+        $escaped = htmlspecialchars($part, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $html .= $index % 2 === 0 ? nl2br($escaped) : '<a href="' . $escaped . '">' . $escaped . '</a>';
+    }
+    return '<p>' . $html . '</p>';
 }
 
 function plugin_dashglpi_ticket_create_entities_from_payload($rawEntities): array

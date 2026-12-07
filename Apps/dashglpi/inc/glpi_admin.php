@@ -847,7 +847,7 @@ function dashglpi_admin_entitysmtp_encryption(string $value): string
     return in_array($value, ['none', 'tls', 'ssl'], true) ? $value : 'tls';
 }
 
-function dashglpi_admin_bridge_request(string $endpoint, array $payload, array $files = [], string $requestId = ''): array
+function dashglpi_admin_bridge_request(string $endpoint, array $payload, array $files = [], string $requestId = '', bool $preserveHttpStatus = false): array
 {
     $baseUrl = dashglpi_env('DASHGLPI_BRIDGE_BASE_URL', '');
     if ($baseUrl === '') {
@@ -940,7 +940,7 @@ function dashglpi_admin_bridge_request(string $endpoint, array $payload, array $
         if ($error === '' || $error === '1') {
             $error = 'Bridge GLPI retornou erro em ' . $endpoint . ' (HTTP ' . ($status ?: 'sem status') . '). Verifique os logs do GLPI.';
         }
-        throw new RuntimeException($error);
+        throw new RuntimeException($error, $preserveHttpStatus && $status >= 400 ? $status : 0);
     }
 
     return $data;

@@ -1237,6 +1237,10 @@ if (!empty($currentUser['id'])) {
                         </button>
                     </div>
                 </div>
+                <div class="admin-status success kanban-conversion-result" id="kanbanConversionResult" hidden>
+                    <span id="kanbanConversionMessage" role="status"></span>
+                    <a id="kanbanConversionTicket" class="page-action-btn" href="#">Abrir chamado</a>
+                </div>
                 <div id="ticketsKanban" class="kanban-container"></div>
             </div>
         </div>
@@ -3195,20 +3199,44 @@ if (!empty($currentUser['id'])) {
                                 <option value="5">Muito alta</option>
                             </select>
                         </label>
-                        <div class="kanban-task-modal-actions">
-                            <button type="button" class="page-action-btn" data-kanban-task-close>
-                                <span>Cancelar</span>
-                            </button>
-                            <button type="submit" class="admin-submit">
-                                <span id="kanbanTaskSubmitText">Criar Tarefa</span>
-                            </button>
-                        </div>
                     </div>
                 </div>
-                <div class="admin-status" id="kanbanTaskFormStatus"></div>
             </form>
+            <div class="kanban-task-modal-footer">
+                <div class="admin-status" id="kanbanTaskFormStatus" role="status"></div>
+                <small class="kanban-task-conversion-hint" id="kanbanTaskConversionHint" hidden></small>
+                <div class="kanban-task-editor-actions">
+                    <button type="button" form="kanbanTaskForm" class="kanban-task-action kanban-task-action--cancel" data-kanban-task-close aria-label="Cancelar">
+                        <i class="fas fa-times" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" form="kanbanTaskForm" class="kanban-task-action kanban-task-action--convert" id="kanbanTaskConvert" aria-label="Converter GLPI" aria-haspopup="dialog" aria-describedby="kanbanTaskConversionHint" hidden>
+                        <i class="fas fa-paste" aria-hidden="true"></i>
+                    </button>
+                    <button type="submit" form="kanbanTaskForm" class="kanban-task-action kanban-task-action--save" id="kanbanTaskSubmit" aria-label="Criar Tarefa">
+                        <i class="fas fa-plus" id="kanbanTaskSubmitIcon" aria-hidden="true"></i>
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
+    <dialog class="dash-modal-card kanban-task-confirm-dialog" id="kanbanTaskConfirmDialog" aria-labelledby="kanbanTaskConfirmTitle" aria-describedby="kanbanTaskConfirmMessage">
+        <div class="dash-modal-header">
+            <div>
+                <h2 id="kanbanTaskConfirmTitle">Confirmar conversão</h2>
+                <p id="kanbanTaskConfirmMessage">Criar um chamado do tipo Requisição com os dados salvos e arquivar este card no Kanban?</p>
+            </div>
+        </div>
+        <form method="dialog" class="kanban-task-modal-actions">
+            <button type="submit" class="page-action-btn" value="cancel" autofocus>
+                <i class="fas fa-times" aria-hidden="true"></i>
+                <span>Cancelar</span>
+            </button>
+            <button type="submit" class="admin-submit" value="convert">
+                <i class="fas fa-check" aria-hidden="true"></i>
+                <span>Converter em chamado</span>
+            </button>
+        </form>
+    </dialog>
     <?php endif; ?>
 
     <?php if ($canAssets): ?>

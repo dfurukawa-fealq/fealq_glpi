@@ -563,7 +563,7 @@ function plugin_dashglpi_admin_bridge_prepare_actor_session(User $user): void
 }
 
 /** Run a bridge operation with the validated user's native GLPI profile/session. */
-function plugin_dashglpi_admin_bridge_as_actor(array $payload, callable $handler): array
+function plugin_dashglpi_admin_bridge_as_actor(array $payload, callable $handler, bool $requireAssignment = false): array
 {
     $hadSession = array_key_exists('_SESSION', $GLOBALS);
     $saved = $hadSession ? $_SESSION : null;
@@ -593,6 +593,7 @@ function plugin_dashglpi_admin_bridge_as_actor(array $payload, callable $handler
         $probeInput = function_exists('plugin_dashglpi_ticket_create_probe_input')
             ? plugin_dashglpi_ticket_create_probe_input($payload)
             : [];
+        $assignmentDenied = false;
         foreach ($candidateProfiles as $candidateProfileId) {
             Session::changeProfile($candidateProfileId);
             if (!isset($_SESSION['glpiactiveprofile'])) {
@@ -602,8 +603,15 @@ function plugin_dashglpi_admin_bridge_as_actor(array $payload, callable $handler
             Session::loadGroups();
             $ticket = new Ticket();
             if ($ticket->can(-1, CREATE, $probeInput)) {
+                if ($requireAssignment && !$ticket->canAssign()) {
+                    $assignmentDenied = true;
+                    continue;
+                }
                 return $handler($payload);
             }
+        }
+        if ($assignmentDenied) {
+            throw new RuntimeException('Seu perfil não pode atribuir os responsáveis nesta entidade. O card continua no Kanban.', 403);
         }
         throw new RuntimeException('Perfil sem permissao GLPI para abrir chamado nesta entidade.', 403);
     } finally {

@@ -287,16 +287,23 @@ function initKanbanCardActions() {
 
 function setKanbanTaskModalMode(mode, status = 1) {
     const title = document.getElementById('kanbanTaskModalTitle');
-    const submitText = document.getElementById('kanbanTaskSubmitText');
+    const submit = document.getElementById('kanbanTaskSubmit');
+    const submitIcon = document.getElementById('kanbanTaskSubmitIcon');
     const taskId = document.getElementById('kanbanTaskId');
     const statusInput = document.getElementById('kanbanTaskStatus');
     const statusLabel = document.getElementById('kanbanTaskStatusLabel');
+    const conversion = document.getElementById('kanbanTaskConvert');
+    const conversionHint = document.getElementById('kanbanTaskConversionHint');
     const column = KANBAN_COLUMNS.find(col => Number(col.status) === Number(status)) || KANBAN_COLUMNS[0];
 
     DashState.kanbanTaskModalMode = mode === 'edit' ? 'edit' : 'create';
     DashState.kanbanTaskCreateStatus = Number(column.status) || 1;
+    DashState.kanbanTaskConversion = null;
+    if (conversion) conversion.hidden = true;
+    if (conversionHint) conversionHint.hidden = true;
     if (title) title.textContent = mode === 'edit' ? 'Editar Tarefa' : 'Nova Tarefa';
-    if (submitText) submitText.textContent = mode === 'edit' ? 'Salvar Tarefa' : 'Criar Tarefa';
+    if (submit) submit.setAttribute('aria-label', mode === 'edit' ? 'Salvar' : 'Criar Tarefa');
+    if (submitIcon) submitIcon.className = mode === 'edit' ? 'fas fa-save' : 'fas fa-plus';
     if (taskId && mode !== 'edit') taskId.value = '';
     if (statusInput) statusInput.value = String(DashState.kanbanTaskCreateStatus);
     if (statusLabel) statusLabel.textContent = column.label;
@@ -306,7 +313,7 @@ function openKanbanTaskCreateModal(status) {
     const modal = document.getElementById('kanbanTaskModal');
     const form = document.getElementById('kanbanTaskForm');
     const statusMessage = document.getElementById('kanbanTaskFormStatus');
-    if (!modal || !form) return;
+    if (!modal || !form || DashState.kanbanTaskWriting) return;
 
     form.reset();
     setKanbanTaskModalMode('create', status);
@@ -325,7 +332,7 @@ async function openKanbanTaskEditModal(taskId) {
     const modal = document.getElementById('kanbanTaskModal');
     const form = document.getElementById('kanbanTaskForm');
     const statusMessage = document.getElementById('kanbanTaskFormStatus');
-    if (!modal || !form || !taskId) return;
+    if (!modal || !form || !taskId || DashState.kanbanTaskWriting) return;
 
     form.reset();
     setKanbanTaskModalMode('edit', 1);
@@ -346,6 +353,7 @@ async function openKanbanTaskEditModal(taskId) {
             action: 'detail',
             task_id: String(taskId),
         }, 'Erro de conexão ao consultar tarefa.');
+        if (modal.hidden || Number(form.elements.task_id.value) !== Number(taskId)) return;
         if (!data.ok) throw new Error(data.error || 'Não foi possível consultar a tarefa.');
         fillKanbanTaskForm(data.task || {});
         if (statusMessage) {
@@ -354,6 +362,7 @@ async function openKanbanTaskEditModal(taskId) {
         }
         setTimeout(() => form.elements.name?.focus(), 50);
     } catch (error) {
+        if (modal.hidden || Number(form.elements.task_id.value) !== Number(taskId)) return;
         if (statusMessage) {
             statusMessage.textContent = error.message || 'Erro ao consultar tarefa.';
             statusMessage.className = 'admin-status error';
@@ -380,6 +389,7 @@ function fillKanbanTaskForm(task) {
             : [{ id: Number(task.owner_users_id || 0), name: task.owner_name || task.technician_name || '-' }],
         false
     );
+    setupKanbanTaskConversion(form, task);
 }
 
 async function loadKanbanTaskEntityOptions() {
@@ -495,7 +505,7 @@ function setKanbanTaskEntity(entityId) {
 
 function closeKanbanTaskCreateModal() {
     const modal = document.getElementById('kanbanTaskModal');
-    if (modal) modal.hidden = true;
+    if (modal && !DashState.kanbanTaskWriting) modal.hidden = true;
 }
 
 function initKanbanTaskModal() {
@@ -511,6 +521,7 @@ function initKanbanTaskModal() {
         event.preventDefault();
         await saveKanbanTask(form);
     });
+    document.getElementById('kanbanTaskConvert')?.addEventListener('click', () => convertKanbanTask(form));
 
     const ownerSearch = document.getElementById('kanbanTaskOwnerSearch');
     ownerSearch?.addEventListener('input', () => renderKanbanTaskOwnerOptions(true));
@@ -695,52 +706,152 @@ function setKanbanTaskOwners(owners, clearSearch = true) {
     renderKanbanTaskOwnerOptions(false);
 }
 
-async function saveKanbanTask(form) {
-    const status = document.getElementById('kanbanTaskFormStatus');
-    const submit = form.querySelector('button[type="submit"]');
-    const mode = DashState.kanbanTaskModalMode === 'edit' ? 'edit' : 'create';
-    const taskId = Number(document.getElementById('kanbanTaskId')?.value || 0);
-    if (status) {
-        status.textContent = mode === 'edit' ? 'Salvando tarefa...' : 'Criando tarefa...';
-        status.className = 'admin-status';
+function kanbanTaskFormFields(form) {
+    const formData = new FormData(form);
+    return {
+        name: formData.get('name') || '',
+        content: formData.get('content') || '',
+        entities_id: formData.get('entities_id') || '0',
+        is_private: form.elements.is_private?.checked ? '1' : '0',
+        priority: formData.get('priority') || '3',
+        status: formData.get('status') || String(DashState.kanbanTaskCreateStatus || 1),
+        owner_users_id: formData.get('owner_users_id') || String(typeof DASHGLPI_CURRENT_USER_ID !== 'undefined' ? DASHGLPI_CURRENT_USER_ID : 0),
+        owner_user_ids: JSON.stringify(kanbanSelectedTaskOwners().map(owner => Number(owner.id)).filter(id => id > 0)),
+    };
+}
+
+function setupKanbanTaskConversion(form, task) {
+    const button = document.getElementById('kanbanTaskConvert');
+    const hint = document.getElementById('kanbanTaskConversionHint');
+    if (!button || !hint || !Number(task.revision)) return;
+
+    const fields = kanbanTaskFormFields(form);
+    DashState.kanbanTaskConversion = {
+        revision: Number(task.revision),
+        savedFields: JSON.stringify(fields),
+        entityText: document.getElementById('kanbanTaskEntitySearch')?.value,
+    };
+    let message = '';
+    if (Number(task.is_private) === 1) {
+        message = 'Desmarque “Privada” e salve a tarefa para converter.';
+    } else if (!fields.content.trim()) {
+        message = 'Preencha e salve a descrição para converter.';
     }
-    if (submit) submit.disabled = true;
+    hint.textContent = message;
+    hint.hidden = !message;
+    button.disabled = Boolean(message);
+    button.hidden = false;
+}
+
+function setKanbanTaskFormStatus(message, type = '') {
+    const status = document.getElementById('kanbanTaskFormStatus');
+    if (!status) return;
+    status.textContent = message;
+    status.className = type ? `admin-status ${type}` : 'admin-status';
+}
+
+function lockKanbanTaskForm(form) {
+    DashState.kanbanTaskWriting = true;
+    const controls = Array.from(form.elements).filter(control => !control.disabled && control.type !== 'hidden');
+    controls.forEach(control => { control.disabled = true; });
+    return () => {
+        controls.forEach(control => { control.disabled = false; });
+        DashState.kanbanTaskWriting = false;
+    };
+}
+
+function confirmKanbanTaskConversion() {
+    const dialog = document.getElementById('kanbanTaskConfirmDialog');
+    if (!dialog || dialog.open) return Promise.resolve(false);
+
+    return new Promise(resolve => {
+        const finish = event => {
+            event.preventDefault();
+            dialog.removeEventListener('submit', finish);
+            dialog.removeEventListener('cancel', finish);
+            dialog.close();
+            resolve(event.submitter?.value === 'convert');
+        };
+        dialog.addEventListener('submit', finish);
+        dialog.addEventListener('cancel', finish);
+        dialog.showModal();
+    });
+}
+
+async function convertKanbanTask(form) {
+    const conversion = DashState.kanbanTaskConversion;
+    const taskId = Number(form.elements.task_id.value);
+    if (!conversion || !taskId || DashState.kanbanTaskWriting) return;
+
+    commitKanbanTaskEntityText();
+    const fields = kanbanTaskFormFields(form);
+    if (fields.is_private === '1') {
+        setKanbanTaskFormStatus('Desmarque “Privada” e salve a tarefa antes de converter.', 'error');
+        return;
+    }
+    if (JSON.stringify(fields) !== conversion.savedFields || document.getElementById('kanbanTaskEntitySearch')?.value !== conversion.entityText) {
+        setKanbanTaskFormStatus('Salve as alterações da tarefa antes de converter.', 'error');
+        return;
+    }
+    if (!await confirmKanbanTaskConversion() || DashState.kanbanTaskConversion !== conversion || DashState.kanbanTaskWriting) return;
+
+    const unlock = lockKanbanTaskForm(form);
+    setKanbanTaskFormStatus('Convertendo tarefa em chamado...');
+    let ticket;
+    try {
+        const data = await dashglpiPostForm(`${PLUGIN_ROOT}/ajax/kanban_tasks.php`, {
+            action: 'convert_to_ticket',
+            task_id: String(taskId),
+            revision: String(conversion.revision),
+        }, 'Erro de conexão ao converter. Tente novamente para recuperar o chamado caso ele já tenha sido criado.');
+        if (!data?.ok || !Number(data.ticket?.id)) throw new Error(data?.error || 'O GLPI não retornou o chamado da conversão. Tente novamente.');
+        ticket = data.ticket;
+    } catch (error) {
+        setKanbanTaskFormStatus(error.message, 'error');
+    } finally {
+        unlock();
+    }
+    if (!ticket) return;
+
+    closeKanbanTaskCreateModal();
+    DashState.kanbanTasksGlobal = (DashState.kanbanTasksGlobal || []).filter(task => Number(task.id) !== taskId);
+    const result = document.getElementById('kanbanConversionResult');
+    const message = document.getElementById('kanbanConversionMessage');
+    const link = document.getElementById('kanbanConversionTicket');
+    message.textContent = `Chamado #${Number(ticket.id)} criado.`;
+    link.href = ticket.url || `ticket.php?ticket_id=${Number(ticket.id)}`;
+    result.hidden = false;
+    link.focus();
+    renderKanbanBoard();
+    await loadTicketLists();
+}
+
+async function saveKanbanTask(form) {
+    if (DashState.kanbanTaskWriting) return;
+    const mode = DashState.kanbanTaskModalMode === 'edit' ? 'edit' : 'create';
+    const taskId = Number(form.elements.task_id.value);
+    if (mode === 'edit' && !taskId) return;
+    commitKanbanTaskEntityText();
+    const fields = kanbanTaskFormFields(form);
+    const unlock = lockKanbanTaskForm(form);
+    setKanbanTaskFormStatus(mode === 'edit' ? 'Salvando tarefa...' : 'Criando tarefa...');
 
     try {
-        commitKanbanTaskEntityText();
-        const formData = new FormData(form);
-        const fields = {
-            action: mode === 'edit' ? 'update' : 'create',
-            task_id: String(taskId || ''),
-            name: formData.get('name') || '',
-            content: formData.get('content') || '',
-            entities_id: formData.get('entities_id') || '0',
-            is_private: form.elements.is_private?.checked ? '1' : '0',
-            priority: formData.get('priority') || '3',
-            status: formData.get('status') || String(DashState.kanbanTaskCreateStatus || 1),
-            owner_users_id: formData.get('owner_users_id') || String(typeof DASHGLPI_CURRENT_USER_ID !== 'undefined' ? DASHGLPI_CURRENT_USER_ID : 0),
-            owner_user_ids: JSON.stringify(kanbanSelectedTaskOwners().map(owner => Number(owner.id)).filter(id => id > 0)),
-        };
-        if (mode === 'edit' && taskId <= 0) throw new Error('Tarefa inválida.');
         const data = await dashglpiPostForm(
             `${PLUGIN_ROOT}/ajax/kanban_tasks.php`,
-            fields,
+            { ...fields, action: mode === 'edit' ? 'update' : 'create', task_id: String(taskId || '') },
             mode === 'edit' ? 'Erro de conexão ao salvar tarefa.' : 'Erro de conexão ao criar tarefa.'
         );
         if (!data.ok) throw new Error(data.error || (mode === 'edit' ? 'Não foi possível salvar a tarefa.' : 'Não foi possível criar a tarefa.'));
-        closeKanbanTaskCreateModal();
-        await loadKanbanTasks();
-        renderKanbanBoard();
     } catch (error) {
-        if (status) {
-            status.textContent = error.message;
-            status.className = 'admin-status error';
-        } else {
-            alert(error.message);
-        }
+        setKanbanTaskFormStatus(error.message, 'error');
+        return;
     } finally {
-        if (submit) submit.disabled = false;
+        unlock();
     }
+    closeKanbanTaskCreateModal();
+    await loadKanbanTasks();
+    renderKanbanBoard();
 }
 
 async function updateKanbanTaskStatus(taskId, newStatus) {

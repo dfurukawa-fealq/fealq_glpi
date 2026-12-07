@@ -9400,13 +9400,19 @@ body.light-mode .dash-modal-card {
 }
 
 .kanban-task-form {
-    margin-top: 18px;
+    margin: 14px -24px 0;
+    padding: 4px 24px 18px;
+    overflow-y: auto;
 }
 
 .kanban-task-modal-card {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
     width: min(900px, 100%);
     max-height: calc(100vh - 40px);
-    overflow-y: auto;
+    max-height: calc(100dvh - 40px);
+    padding-bottom: 0;
+    overflow: hidden;
 }
 
 .kanban-task-form-grid {
@@ -9425,13 +9431,9 @@ body.light-mode .dash-modal-card {
     min-width: 0;
 }
 
-.kanban-task-form-side {
-    min-height: 382px;
-}
-
 .kanban-task-form textarea {
     width: 100%;
-    min-height: 382px;
+    min-height: clamp(220px, 37vh, 340px);
     resize: vertical;
 }
 
@@ -9484,18 +9486,89 @@ body.light-mode .dash-modal-card {
     display: flex;
     justify-content: flex-end;
     align-items: center;
-    gap: 12px;
-    margin-top: auto;
-    padding-top: 48px;
+    gap: 10px;
+}
+
+.kanban-task-modal-footer {
+    padding: 14px 0 18px;
+    border-top: 1px solid var(--control-border);
+}
+
+.kanban-task-modal-footer .admin-status {
+    min-height: 0;
+    margin: 0;
+}
+
+.kanban-task-modal-footer .admin-status:not(:empty) {
+    margin-bottom: 10px;
+}
+
+.kanban-task-editor-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.kanban-task-action {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 12px;
+    background: var(--kanban-action-color);
+    color: #fff;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+.kanban-task-action--cancel { --kanban-action-color: #b91c1c; }
+.kanban-task-action--convert { --kanban-action-color: #c2410c; }
+.kanban-task-action--save { --kanban-action-color: #1d4ed8; }
+
+.kanban-task-action:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.kanban-task-action:enabled:hover {
+    filter: brightness(1.1);
+}
+
+.kanban-task-action:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.kanban-task-action:is(:hover, :focus-visible)::after {
+    content: attr(aria-label);
+    position: absolute;
+    z-index: 1;
+    inset-inline-end: 0;
+    bottom: calc(100% + 7px);
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: #172033;
+    color: #fff;
+    font-size: 0.75rem;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.kanban-task-conversion-hint:not([hidden]) {
+    display: block;
+    margin-bottom: 8px;
+    color: var(--text-sec);
+    font-size: 0.78rem;
+    text-align: end;
 }
 
 .kanban-task-modal-actions .page-action-btn,
 .kanban-task-modal-actions .admin-submit {
-    min-width: 132px;
     min-height: 44px;
-    justify-content: center;
-    padding: 0 18px;
+    padding: 8px 14px;
     border-radius: 12px;
+    font-size: 0.86rem;
 }
 
 .kanban-task-modal-actions .admin-submit {
@@ -9503,15 +9576,38 @@ body.light-mode .dash-modal-card {
     width: auto;
 }
 
+.kanban-task-confirm-dialog {
+    width: min(440px, calc(100% - 32px));
+    margin: auto;
+}
+
+.kanban-task-confirm-dialog::backdrop {
+    background: rgba(2, 6, 23, 0.55);
+}
+
+.kanban-task-confirm-dialog .kanban-task-modal-actions {
+    padding-top: 20px;
+}
+
+.kanban-conversion-result:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 12px;
+}
+
 @media (max-width: 520px) {
     .kanban-task-modal-actions {
-        flex-direction: column-reverse;
+        flex-direction: column;
         align-items: stretch;
     }
 
     .kanban-task-modal-actions .page-action-btn,
     .kanban-task-modal-actions .admin-submit {
         width: 100%;
+        padding-inline: 10px;
+        gap: 8px;
     }
 }
 
@@ -9525,17 +9621,8 @@ body.light-mode .dash-modal-card {
         gap: 14px;
     }
 
-    .kanban-task-form-side {
-        min-height: 0;
-    }
-
     .kanban-task-form textarea {
         min-height: 128px;
-    }
-
-    .kanban-task-modal-actions {
-        margin-top: 18px;
-        padding-top: 0;
     }
 }
 

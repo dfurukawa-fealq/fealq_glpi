@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/ticket_create.php';
+require_once __DIR__ . '/itil_types.php';
 
 const DASHGLPI_KANBAN_TASKS_TABLE = 'glpi_plugin_dashglpi_kanban_tasks';
 const DASHGLPI_KANBAN_TASK_OWNERS_TABLE = 'glpi_plugin_dashglpi_kanban_task_owners';
@@ -26,6 +27,8 @@ function dashglpi_kanban_tasks_ensure_schema(): void
             `due_date` DATETIME NULL,
             `is_private` TINYINT UNSIGNED NOT NULL DEFAULT 0,
             `is_deleted` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+            `revision` INT UNSIGNED NOT NULL DEFAULT 1,
+            `converted_tickets_id` INT UNSIGNED NULL,
             `date_creation` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             `date_mod` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             PRIMARY KEY (`id`),
@@ -36,6 +39,8 @@ function dashglpi_kanban_tasks_ensure_schema(): void
 
     dashglpi_kanban_tasks_ensure_column('nseq', 'ALTER TABLE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` ADD COLUMN `nseq` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `priority`');
     dashglpi_kanban_tasks_ensure_column('is_private', 'ALTER TABLE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` ADD COLUMN `is_private` TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER `due_date`');
+    dashglpi_kanban_tasks_ensure_column('revision', 'ALTER TABLE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` ADD COLUMN `revision` INT UNSIGNED NOT NULL DEFAULT 1');
+    dashglpi_kanban_tasks_ensure_column('converted_tickets_id', 'ALTER TABLE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` ADD COLUMN `converted_tickets_id` INT UNSIGNED NULL');
 
     dashglpi_db()->exec(
         'CREATE TABLE IF NOT EXISTS `' . DASHGLPI_KANBAN_TASK_OWNERS_TABLE . "` (
@@ -54,11 +59,17 @@ function dashglpi_kanban_tasks_ensure_column(string $columnName, string $alterSq
 {
     $pdo = dashglpi_db();
     $exists = $pdo->query(
-        'SHOW COLUMNS FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` LIKE ' . $pdo->quote($columnName)
+        'SHOW COLUMNS FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` WHERE Field = ' . $pdo->quote($columnName)
     )->fetch();
 
     if (!$exists) {
-        $pdo->exec($alterSql);
+        try {
+            $pdo->exec($alterSql);
+        } catch (PDOException $e) {
+            if ((int) ($e->errorInfo[1] ?? 0) !== 1060) {
+                throw $e;
+            }
+        }
     }
 }
 
@@ -429,7 +440,7 @@ function dashglpi_kanban_task_get(int $taskId): array
     $creatorLabel = dashglpi_kanban_task_user_label_sql('creator');
     $row = dashglpi_fetch_one(
         "SELECT kt.id, kt.name, kt.content, kt.status, kt.priority, kt.nseq, kt.entities_id,
-                kt.owner_users_id, kt.creator_users_id, kt.due_date, kt.is_private,
+                kt.owner_users_id, kt.creator_users_id, kt.due_date, kt.is_private, kt.revision,
                 kt.date_creation AS date, kt.date_mod,
                 COALESCE(e.completename, e.name, 'Entidade raiz') AS entity_name,
                 $ownerLabel AS owner_name,
@@ -445,10 +456,62 @@ function dashglpi_kanban_task_get(int $taskId): array
     );
 
     if ($row) {
-        return dashglpi_kanban_task_view_model($row);
+        return dashglpi_kanban_task_view_model($row) + ['revision' => (int) $row['revision']];
     }
 
     throw new RuntimeException('Tarefa não encontrada ou fora do seu escopo.');
+}
+
+function dashglpi_kanban_task_convert(int $taskId, int $revision): array
+{
+    if ($taskId <= 0 || $revision <= 0) {
+        throw new RuntimeException('Tarefa ou revisão inválida.', 400);
+    }
+    dashglpi_kanban_tasks_ensure_schema();
+    $context = dashglpi_current_user_context();
+    $scope = dashglpi_kanban_task_scope(false);
+    if (!empty($context['lock_my_tasks'])) {
+        $mine = dashglpi_kanban_task_scope(true);
+        $scope['sql'] .= $mine['sql'];
+        $scope['params'] = array_merge($scope['params'], $mine['params']);
+    }
+    $task = dashglpi_fetch_one(
+        'SELECT kt.entities_id, kt.revision, kt.converted_tickets_id FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` kt'
+        . ' WHERE kt.id = ? AND (kt.is_deleted = 0 OR kt.converted_tickets_id IS NOT NULL)' . $scope['sql'],
+        array_merge([$taskId], $scope['params'])
+    );
+    if (!$task) {
+        throw new RuntimeException('Tarefa não encontrada ou fora do seu escopo.', 404);
+    }
+    if (empty($task['converted_tickets_id']) && (int) $task['revision'] !== $revision) {
+        throw new RuntimeException('A tarefa foi alterada. Reabra o card para converter a versão atual.', 409);
+    }
+
+    $creationScope = dashglpi_ticket_create_scope();
+    $entityId = (int) $task['entities_id'];
+    if (empty($task['converted_tickets_id']) && !in_array($entityId, $creationScope['entity_ids'], true)) {
+        throw new RuntimeException('Entidade selecionada fora do seu escopo de acesso.', 403);
+    }
+    $result = dashglpi_admin_bridge_request('ticket_create_config.php', [
+        'action' => 'convert_kanban_task',
+        'actor' => [
+            'user_id' => (int) ($context['user_id'] ?? 0),
+            'profile_id' => (int) ($creationScope['profile_id'] ?? 0),
+        ],
+        'task_id' => $taskId,
+        'revision' => $revision,
+        'entities_id' => $entityId,
+    ], preserveHttpStatus: true);
+
+    $ticketId = (int) ($result['ticket']['id'] ?? 0);
+    if ($ticketId <= 0) {
+        throw new RuntimeException('O GLPI não retornou o chamado da conversão. Tente novamente.');
+    }
+
+    return [
+        'ticket' => ['id' => $ticketId, 'url' => dashglpi_itil_glpi_url(dashglpi_itil_type('ticket'), $ticketId)],
+        'idempotent_replay' => !empty($result['idempotent_replay']),
+    ];
 }
 
 function dashglpi_kanban_task_assert_access(int $taskId): void
@@ -476,7 +539,7 @@ function dashglpi_kanban_task_update_status(int $taskId, int $status): array
         : dashglpi_kanban_task_next_nseq($status, (int) ($task['entities_id'] ?? 0));
 
     $stmt = dashglpi_db()->prepare(
-        'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` SET status = ?, nseq = ?, date_mod = NOW() WHERE id = ? AND is_deleted = 0'
+        'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` SET status = ?, nseq = ?, revision = revision + 1, date_mod = NOW() WHERE id = ? AND is_deleted = 0'
     );
     $stmt->execute([$status, $nseq, $taskId]);
 
@@ -518,7 +581,7 @@ function dashglpi_kanban_task_reorder(int $taskId, int $status, array $orderedId
     try {
         $move = $pdo->prepare(
             'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '`
-             SET status = ?, date_mod = NOW()
+             SET status = ?, revision = revision + 1, date_mod = NOW()
              WHERE id = ? AND is_deleted = 0'
         );
         $move->execute([$status, $taskId]);
@@ -526,12 +589,12 @@ function dashglpi_kanban_task_reorder(int $taskId, int $status, array $orderedId
         $seq = 1;
         $update = $pdo->prepare(
             'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '`
-             SET nseq = ?, date_mod = NOW()
+             SET revision = revision + (nseq <> ?), nseq = ?, date_mod = NOW()
              WHERE id = ? AND status = ? AND is_deleted = 0'
         );
         foreach ($ids as $id) {
             dashglpi_kanban_task_assert_access($id);
-            $update->execute([$seq, $id, $status]);
+            $update->execute([$seq, $seq, $id, $status]);
             $seq++;
         }
         $pdo->commit();
@@ -581,9 +644,14 @@ function dashglpi_kanban_task_update(int $taskId, array $input): array
     $pdo = dashglpi_db();
     $pdo->beginTransaction();
     try {
+        $lock = $pdo->prepare('SELECT id FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` WHERE id = ? AND is_deleted = 0 FOR UPDATE');
+        $lock->execute([$taskId]);
+        if (!$lock->fetchColumn()) {
+            throw new RuntimeException('Tarefa não encontrada ou fora do seu escopo.', 404);
+        }
         $stmt = $pdo->prepare(
             'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '`
-             SET name = ?, content = ?, status = ?, priority = ?, nseq = ?, entities_id = ?, owner_users_id = ?, is_private = ?, date_mod = NOW()
+             SET name = ?, content = ?, status = ?, priority = ?, nseq = ?, entities_id = ?, owner_users_id = ?, is_private = ?, revision = revision + 1, date_mod = NOW()
              WHERE id = ? AND is_deleted = 0'
         );
         $stmt->execute([$name, $content, $status, $priority, $nseq, $entityId, $ownerId, $isPrivate, $taskId]);
