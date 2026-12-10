@@ -296,25 +296,29 @@ function dashglpi_kanban_task_description_excerpt(string $content): string
 
 function dashglpi_kanban_tasks_list(array $filters = []): array
 {
+    require_once __DIR__ . '/kanban_order.php';
     dashglpi_kanban_tasks_ensure_schema();
+    dashglpi_kanban_order_ensure_schema();
 
     $scope = dashglpi_kanban_task_scope(dashglpi_kanban_task_filter_my_tasks($filters), 'kt');
     $ownerLabel = dashglpi_kanban_task_user_label_sql('owner');
     $creatorLabel = dashglpi_kanban_task_user_label_sql('creator');
 
     $rows = dashglpi_fetch_all(
-        "SELECT kt.id, kt.name, kt.content, kt.status, kt.priority, kt.nseq, kt.entities_id,
+        "SELECT kt.id, kt.name, kt.content, kt.status, kt.priority, kt.nseq, kt.entities_id, placement.position AS kanban_position,
                 kt.owner_users_id, kt.creator_users_id, kt.due_date, kt.is_private,
                 kt.date_creation AS date, kt.date_mod,
                 COALESCE(e.completename, e.name, 'Entidade raiz') AS entity_name,
                 $ownerLabel AS owner_name,
                 $creatorLabel AS creator_name
          FROM `" . DASHGLPI_KANBAN_TASKS_TABLE . "` kt
+         LEFT JOIN " . DASHGLPI_KANBAN_ORDER_TABLE . " placement
+           ON placement.item_type = 'task' AND placement.item_id = kt.id AND placement.status = kt.status
          LEFT JOIN glpi_entities e ON e.id = kt.entities_id
          LEFT JOIN glpi_users owner ON owner.id = kt.owner_users_id
          LEFT JOIN glpi_users creator ON creator.id = kt.creator_users_id
          WHERE kt.is_deleted = 0" . $scope['sql'] . "
-         ORDER BY kt.status ASC, kt.nseq ASC, kt.date_mod DESC, kt.id DESC
+         ORDER BY placement.position IS NULL, kt.status ASC, placement.position, kt.nseq ASC, kt.date_mod DESC, kt.id DESC
          LIMIT 500",
         $scope['params']
     );
@@ -347,6 +351,7 @@ function dashglpi_kanban_task_view_model(array $row): array
         'priority' => max(1, min(5, (int) ($row['priority'] ?? 3))),
         'priority_label' => 'Prioridade ' . max(1, min(5, (int) ($row['priority'] ?? 3))),
         'nseq' => (int) ($row['nseq'] ?? 0),
+        'kanban_position' => isset($row['kanban_position']) ? (int) $row['kanban_position'] : null,
         'entities_id' => (int) ($row['entities_id'] ?? 0),
         'entity_name' => (string) ($row['entity_name'] ?? 'Entidade raiz'),
         'owner_users_id' => $ownerId,
@@ -534,15 +539,14 @@ function dashglpi_kanban_task_update_status(int $taskId, int $status): array
     dashglpi_kanban_task_assert_access($taskId);
     $status = dashglpi_kanban_task_valid_status($status);
     $task = dashglpi_kanban_task_get($taskId);
-    $nseq = (int) ($task['status'] ?? 0) === $status
-        ? (int) ($task['nseq'] ?? 0)
-        : dashglpi_kanban_task_next_nseq($status, (int) ($task['entities_id'] ?? 0));
-
-    $stmt = dashglpi_db()->prepare(
-        'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '` SET status = ?, nseq = ?, revision = revision + 1, date_mod = NOW() WHERE id = ? AND is_deleted = 0'
-    );
-    $stmt->execute([$status, $nseq, $taskId]);
-
+    if ((int) $task['status'] === $status) {
+        return $task;
+    }
+    require_once __DIR__ . '/kanban_order.php';
+    dashglpi_kanban_place_item([
+        'item_type' => 'task', 'item_id' => $taskId, 'from_status' => (int) $task['status'],
+        'status' => $status, 'side' => 'end',
+    ]);
     return dashglpi_kanban_task_get($taskId);
 }
 
@@ -564,6 +568,10 @@ function dashglpi_kanban_task_reorder(int $taskId, int $status, array $orderedId
     dashglpi_kanban_tasks_ensure_schema();
     dashglpi_kanban_task_assert_access($taskId);
     $status = dashglpi_kanban_task_valid_status($status);
+    $task = dashglpi_kanban_task_get($taskId);
+    if ((int) $task['status'] !== $status) {
+        return dashglpi_kanban_task_update_status($taskId, $status);
+    }
 
     $ids = [];
     foreach ($orderedIds as $rawId) {
@@ -576,9 +584,13 @@ function dashglpi_kanban_task_reorder(int $taskId, int $status, array $orderedId
         $ids[] = $taskId;
     }
 
+    require_once __DIR__ . '/kanban_order.php';
+    dashglpi_kanban_order_ensure_schema();
     $pdo = dashglpi_db();
     $pdo->beginTransaction();
     try {
+        dashglpi_kanban_lock_columns($pdo, $status, $status);
+        dashglpi_kanban_lock_item($pdo, 'task', $taskId, $status);
         $move = $pdo->prepare(
             'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '`
              SET status = ?, revision = revision + 1, date_mod = NOW()
@@ -634,21 +646,26 @@ function dashglpi_kanban_task_update(int $taskId, array $input): array
     $ownerIds = dashglpi_kanban_task_owner_ids($input, $userId);
     $ownerId = (int) ($ownerIds[0] ?? $userId);
     $current = dashglpi_kanban_task_get($taskId);
+    $fromStatus = (int) $current['status'];
+    $changesColumn = $fromStatus !== $status;
     $entityId = dashglpi_kanban_task_entity_id($input, (int) ($current['entities_id'] ?? 0));
     $isPrivate = !empty($input['is_private']) ? 1 : 0;
-    $nseq = (int) ($current['status'] ?? 0) === $status
+    $nseq = !$changesColumn
         && (int) ($current['entities_id'] ?? 0) === $entityId
         ? (int) ($current['nseq'] ?? 0)
         : dashglpi_kanban_task_next_nseq($status, $entityId);
 
+    require_once __DIR__ . '/kanban_order.php';
+    if ($changesColumn) {
+        dashglpi_kanban_order_ensure_schema();
+    }
     $pdo = dashglpi_db();
     $pdo->beginTransaction();
     try {
-        $lock = $pdo->prepare('SELECT id FROM `' . DASHGLPI_KANBAN_TASKS_TABLE . '` WHERE id = ? AND is_deleted = 0 FOR UPDATE');
-        $lock->execute([$taskId]);
-        if (!$lock->fetchColumn()) {
-            throw new RuntimeException('Tarefa não encontrada ou fora do seu escopo.', 404);
+        if ($changesColumn) {
+            dashglpi_kanban_lock_columns($pdo, $fromStatus, $status);
         }
+        dashglpi_kanban_lock_item($pdo, 'task', $taskId, $fromStatus);
         $stmt = $pdo->prepare(
             'UPDATE `' . DASHGLPI_KANBAN_TASKS_TABLE . '`
              SET name = ?, content = ?, status = ?, priority = ?, nseq = ?, entities_id = ?, owner_users_id = ?, is_private = ?, revision = revision + 1, date_mod = NOW()
@@ -656,6 +673,9 @@ function dashglpi_kanban_task_update(int $taskId, array $input): array
         );
         $stmt->execute([$name, $content, $status, $priority, $nseq, $entityId, $ownerId, $isPrivate, $taskId]);
         dashglpi_kanban_task_sync_owners($taskId, $ownerIds);
+        if ($changesColumn) {
+            dashglpi_kanban_save_placement($pdo, $status, 'task:' . $taskId, 'top');
+        }
         $pdo->commit();
     } catch (Throwable $e) {
         $pdo->rollBack();

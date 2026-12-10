@@ -361,6 +361,7 @@ const DashAttendance = {
     },
     reset(ticketId, trigger = null) {
         this.generation++; this.ticket = null; this.cursor = null; this.events = []; this.catalog = null;
+        this.onStatusSaved = null;
         this.catalogRequest++; this.initialProperties = ''; this.initialStatus = '';
         this.userTouchedFields.clear();
         const source = trigger || document.activeElement;
@@ -722,8 +723,12 @@ const DashAttendance = {
             this.clearDraft(id);
             this.userTouchedFields.clear();
             await this.refresh(statusId !== 'attendancePropertiesStatus');
-            await loadTicketLists();
-            this.status(statusId, 'Alteração registrada no GLPI.', 'success');
+            if (!this.isCurrent(generation, id)) return;
+            const changesStatus = payload.action === 'update_status' || endpoint === 'ticket_solution.php';
+            const placement = changesStatus && await this.onStatusSaved?.(Number(data.result?.status ?? this.ticket?.status));
+            if (placement) this.onStatusSaved = null;
+            else await loadTicketLists();
+            this.status(statusId, placement?.error || 'Alteração registrada no GLPI.', placement?.error ? 'error' : 'success');
         } catch (error) {
             if (this.isCurrent(generation, id)) {
                 this.status(statusId, `${error.message} ${saved ? 'A gravação foi confirmada; recarregue os dados.' : 'Seu texto foi preservado. Recarregue os dados e confira o histórico antes de reenviar.'}`, 'error');
@@ -756,13 +761,16 @@ const DashAttendance = {
 
 // Atalhos da fila usam a mesma revisão e o mesmo backend da modal.
 const dashglpiAttendancePendingUpdates = new Set();
-async function dashglpiAttendanceQuickUpdate(ticketId, payload) {
+async function dashglpiAttendanceQuickUpdate(ticketId, payload, expectedStatus = null) {
     if (dashglpiAttendancePendingUpdates.has(ticketId)) return { ok: false, error: 'Aguarde a operação em andamento.' };
     dashglpiAttendancePendingUpdates.add(ticketId);
     try {
         const response = await fetch(`${PLUGIN_ROOT}/ajax/ticket_detail.php?ticket_id=${encodeURIComponent(ticketId)}`, { headers: { Accept: 'application/json' } });
         const detail = await response.json();
         if (!response.ok || !detail.ok || !detail.ticket?.revision) throw new Error(detail.error || 'Não foi possível consultar o chamado.');
+        if (expectedStatus !== null && Number(detail.ticket.status) !== expectedStatus) {
+            return { ok: false, error: 'O chamado mudou de coluna. A lista será atualizada.' };
+        }
         const form = new FormData();
         Object.entries({ ...payload, ticket_id: ticketId, revision: detail.ticket.revision, csrf_token: DASHGLPI_CSRF_TOKEN }).forEach(([key, value]) => form.set(key, String(value)));
         const result = await fetch(`${PLUGIN_ROOT}/ajax/ticket_update.php`, { method: 'POST', headers: { Accept: 'application/json' }, body: form });

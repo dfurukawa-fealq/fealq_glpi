@@ -1083,7 +1083,8 @@ if (!empty($currentUser['id'])) {
                             </label>
                             <label>Status<select id="attendanceStatus"></select></label>
                             <div id="attendancePendingFields" class="is-hidden">
-                                <label>Motivo da pendência<textarea id="attendancePendingReason" rows="2"></textarea></label>
+                                <label>Motivo da pendência<textarea id="attendancePendingReason" rows="2" aria-describedby="attendancePendingReasonHint"></textarea></label>
+                                <small id="attendancePendingReasonHint">Informe o motivo se selecionar um tipo de pendência.</small>
                                 <label>Tipo de pendência<select id="attendancePendingType" data-attendance-catalog="pendingreasons"></select></label>
                             </div>
                             <label>Urgência<select id="attendanceUrgency"></select></label>
@@ -1236,10 +1237,6 @@ if (!empty($currentUser['id'])) {
                             <i class="fas fa-filter" aria-hidden="true"></i>
                         </button>
                     </div>
-                </div>
-                <div class="admin-status success kanban-conversion-result" id="kanbanConversionResult" hidden>
-                    <span id="kanbanConversionMessage" role="status"></span>
-                    <a id="kanbanConversionTicket" class="page-action-btn" href="#">Abrir chamado</a>
                 </div>
                 <div id="ticketsKanban" class="kanban-container"></div>
             </div>

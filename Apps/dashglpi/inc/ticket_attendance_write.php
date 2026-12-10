@@ -207,12 +207,12 @@ function dashglpi_attendance_update(Ticket $ticket, array $payload): array
             throw new RuntimeException('Transição não permitida. Para solucionar, registre uma solução.', 422);
         }
         $input['status'] = $status;
-        if ($status === Ticket::WAITING) {
-            $reason = trim((string) ($payload['reason'] ?? ''));
+        $reason = trim((string) ($payload['reason'] ?? ''));
+        $pendingId = (int) ($payload['pendingreasons_id'] ?? 0);
+        if ($status === Ticket::WAITING && ($reason !== '' || $pendingId > 0)) {
             if ($reason === '') {
-                throw new RuntimeException('Informe o motivo da pendência.', 422);
+                throw new RuntimeException('Informe o motivo para usar o tipo de pendência selecionado.', 422);
             }
-            $pendingId = (int) ($payload['pendingreasons_id'] ?? 0);
             if ($pendingId > 0) {
                 dashglpi_attendance_validate_item(PendingReason::class, $pendingId, $ticket);
             }

@@ -21,7 +21,7 @@ function dashglpi_attendance_bridge_handle(callable $handler): void
 }
 
 /** Reconstitui direitos nativos a partir de usuário/perfil autenticados pelo Dash. */
-function dashglpi_attendance_as_actor(array $payload, callable $handler): array
+function dashglpi_attendance_as_actor(array $payload, callable $handler, bool $allowProfileFallback = false): array
 {
     $saved = $_SESSION ?? [];
     try {
@@ -41,14 +41,13 @@ function dashglpi_attendance_as_actor(array $payload, callable $handler): array
         if ($requestedProfileId > 0 && !in_array($requestedProfileId, $availableProfiles, true)) {
             throw new RuntimeException('Perfil não pertence ao usuário.', 403);
         }
-        // O Dash pode ter escolhido um perfil padrão diferente daquele que o
-        // usuário tinha ativo no GLPI. Tente primeiro o perfil informado e, se
-        // ele não enxergar este chamado, deixe o próprio GLPI encontrar outro
-        // vínculo real do mesmo usuário. Isso preserva READMY para o requerente
-        // sem transformar a entidade em uma permissão criada pelo Dash.
+        // Chamadas de atendimento usam apenas o perfil efetivo selecionado no
+        // Dash. Conversão interna de tarefas pode procurar outro perfil válido.
         $candidateProfiles = $requestedProfileId > 0
-            ? array_values(array_unique(array_merge([$requestedProfileId], $availableProfiles)))
-            : $availableProfiles;
+            ? ($allowProfileFallback
+                ? array_values(array_unique(array_merge([$requestedProfileId], $availableProfiles)))
+                : [$requestedProfileId])
+            : ($allowProfileFallback ? $availableProfiles : []);
         $ticket = new Ticket();
         if (!$ticket->getFromDB((int) ($payload['ticket_id'] ?? 0)) || $ticket->isDeleted()) {
             throw new RuntimeException('Chamado não encontrado.', 404);

@@ -278,7 +278,8 @@ function plugin_dashglpi_ticket_create_from_kanban(array $payload): array
                 static fn(array $input, Ticket $ticket): array => [
                     'ticket' => ['id' => (int) $ticket->getID()],
                     'idempotent_replay' => true,
-                ]
+                ],
+                true
             );
             $DB->commit();
             return $result;

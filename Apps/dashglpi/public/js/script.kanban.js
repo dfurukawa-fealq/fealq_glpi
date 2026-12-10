@@ -11,6 +11,9 @@ const KANBAN_COLUMNS = [
     { id: 'fechado',     label: 'Fechado',                status: 6, color: 'muted'    },
 ];
 
+let kanbanMoveBusy = false;
+let kanbanMoveFeedback = { message: '', error: false, retry: null };
+
 function kanbanTicketColumn(ticket) {
     // Problema/Manutenção têm status próprios (7-12) mapeados server-side para a
     // coluna equivalente via registry (PLAN-20260709-019 — kanban_status).
@@ -41,21 +44,32 @@ function kanbanCategoryChipsHtml(value) {
     return `<div class="kanban-card-category-chips">${chips.map(part => `<span title="${escHtml(part)}">${escHtml(part)}</span>`).join('')}</div>`;
 }
 
+function kanbanSortKind(item) {
+    if (isDashglpiKanbanTask(item)) return 1;
+    return item.itemtype && item.itemtype !== 'ticket' ? -1 : 0;
+}
+
 function sortKanbanColumnCards(cards) {
     return [...cards].sort((a, b) => {
-        if (isDashglpiKanbanTask(a) && isDashglpiKanbanTask(b)) {
-            const aSeq = Number(a.nseq || 0);
-            const bSeq = Number(b.nseq || 0);
-            if (aSeq !== bSeq) return aSeq - bSeq;
-            return Number(a.id || 0) - Number(b.id || 0);
+        const aKind = kanbanSortKind(a);
+        const bKind = kanbanSortKind(b);
+        const aPosition = a.kanban_position ?? Infinity;
+        const bPosition = b.kanban_position ?? Infinity;
+        if (aPosition !== bPosition) return aPosition - bPosition;
+        if (aKind !== bKind) return aKind - bKind;
+        if (aKind < 0) return 0;
+        if (aKind === 1) {
+            return Number(a.nseq || 0) - Number(b.nseq || 0) || Number(a.id) - Number(b.id);
         }
-        return 0;
+        return String(b.date || '').localeCompare(String(a.date || '')) || Number(a.id) - Number(b.id);
     });
 }
 
 function renderKanbanBoard() {
     const board = document.getElementById('ticketsKanban');
     if (!board) return;
+    const scrollLeft = board.scrollLeft;
+    const scrollByStatus = new Map([...board.querySelectorAll('.kanban-swimlane')].map(lane => [lane.dataset.status, lane.scrollTop]));
 
     const filtered = [
         ...filteredTicketsForCurrentFilters('ticketsKanbanSearch'),
@@ -91,19 +105,38 @@ function renderKanbanBoard() {
                 </div>
             </div>
             <div class="kanban-swimlane" id="kanban-col-${col.id}" data-status="${col.status}" data-droppable="true">
-                ${cards.map(t => kanbanCardHtml(t, col)).join('')}
+                ${cards.map((t, index) => kanbanCardHtml(t, col, index + 1)).join('')}
                 ${cards.length === 0 ? '<div class="kanban-empty">Vazio</div>' : ''}
             </div>
         </div>`;
-    }).join('')}</div>`;
+    }).join('')}</div>
+    <div class="kanban-move-feedback" hidden>
+        <span role="status"></span>
+        <button type="button" data-kanban-retry-position hidden>Tentar salvar a posição</button>
+    </div>
+    <dialog class="kanban-move-dialog" aria-labelledby="kanbanMoveTitle">
+        <h2 id="kanbanMoveTitle"></h2>
+        <form method="dialog"></form>
+    </dialog>`;
 
-    initKanbanDragDrop();
+    board.scrollLeft = scrollLeft;
+    board.querySelectorAll('.kanban-swimlane').forEach(lane => {
+        lane.scrollTop = scrollByStatus.get(lane.dataset.status) || 0;
+    });
+    renderKanbanMoveFeedback();
+    initKanbanDragDrop(board);
+    initKanbanMoveMenu(board);
     initKanbanCardActions();
 }
 
-function kanbanCardHtml(t, col) {
+function kanbanMoveButton(label) {
+    return `<button type="button" class="kanban-move-button" data-kanban-move aria-haspopup="dialog"
+        title="Mover" aria-label="Mover ${escHtml(label)}"><i class="fas fa-arrows-up-down-left-right" aria-hidden="true"></i></button>`;
+}
+
+function kanbanCardHtml(t, col, position) {
     if (isDashglpiKanbanTask(t)) {
-        return kanbanTaskCardHtml(t);
+        return kanbanTaskCardHtml(t, position);
     }
 
     const statusClass = `kanban-status-${Number(col?.status || t.kanban_status || t.status || 0)}`;
@@ -115,8 +148,9 @@ function kanbanCardHtml(t, col) {
     const categoryChips = kanbanCategoryChipsHtml(t.category || '');
     // Problema/Manutenção são somente leitura (Decisão 3): sem drag e sem ações.
     const isReadonlyRow = Number(t.readonly) === 1;
+    const movable = !DASHGLPI_IS_RESTRICTED_VIEW && !isReadonlyRow;
     return `
-    <div class="kanban-card kanban-glpi-card ${statusClass}" data-ticket-id="${t.id}" draggable="${(DASHGLPI_IS_RESTRICTED_VIEW || isReadonlyRow) ? 'false' : 'true'}" data-ticket-detail="${t.id}" data-itemtype="${escHtml(t.itemtype || 'ticket')}">
+    <div class="kanban-card kanban-glpi-card ${statusClass}" data-ticket-id="${t.id}" draggable="${movable}" data-kanban-key="${isReadonlyRow ? '' : `ticket:${Number(t.id)}`}" data-ticket-detail="${t.id}" data-itemtype="${escHtml(t.itemtype || 'ticket')}">
         <div class="kanban-card-header">
             <span class="kanban-card-id">#${t.id}</span>
             ${isReadonlyRow && t.status_label ? `<span class="kanban-card-sla" title="Status">${escHtml(t.status_label)}</span>` : ''}
@@ -125,6 +159,7 @@ function kanbanCardHtml(t, col) {
             </span>` : ''}
             ${Number(t.notification_failed) === 1 ? '<i class="fas fa-triangle-exclamation notification-failure-icon" title="Falha no envio da notificação"></i>' : ''}
             <span class="priority-dot priority-${t.priority}" title="Prioridade ${t.priority}"></span>
+            ${movable ? kanbanMoveButton(`chamado #${Number(t.id)}`) : ''}
         </div>
         <p class="kanban-card-title">${escHtml(t.name || '')}</p>
         ${categoryChips}
@@ -146,21 +181,21 @@ function kanbanCardHtml(t, col) {
     </div>`;
 }
 
-function kanbanTaskCardHtml(t) {
+function kanbanTaskCardHtml(t, position) {
     const owner = kanbanTaskOwnerLabel(t);
-    const nseq = Number(t.nseq || 0);
     const statusClass = `kanban-status-${Number(t.kanban_status || t.status || 1)}`;
     const entityFullLabel = t.entity_name || 'Entidade raiz';
     const entityDisplayLabel = kanbanLastPathPart(entityFullLabel, 'Entidade raiz');
     const categoryChips = kanbanCategoryChipsHtml(t.category || t.category_name || '');
     return `
-    <div class="kanban-card kanban-task-card ${statusClass}" data-kanban-task-id="${Number(t.id)}" data-kanban-task-detail="${Number(t.id)}" data-kanban-nseq="${nseq}" draggable="true" tabindex="0" role="button" aria-label="Editar tarefa #${Number(t.id)}">
+    <div class="kanban-card kanban-task-card ${statusClass}" data-kanban-task-id="${Number(t.id)}" data-kanban-key="task:${Number(t.id)}" draggable="true">
         <div class="kanban-card-header">
-            <span class="kanban-card-id">Tarefa #${Number(t.id)}</span>
-            <span class="kanban-card-seq" title="Sequência na lista">Seq ${nseq}</span>
+            <button type="button" class="kanban-card-id kanban-task-detail-button" data-kanban-task-edit="${Number(t.id)}" aria-label="Editar tarefa #${Number(t.id)}">Tarefa #${Number(t.id)}</button>
+            <span class="kanban-card-seq" title="Posição entre os itens visíveis">Seq ${position}</span>
             <span class="kanban-card-sla is-success" title="Tarefa interna DashGLPI">DashGLPI</span>
             ${Number(t.is_private || 0) === 1 ? '<span class="kanban-card-private" title="Tarefa privada"><i class="fas fa-lock" aria-hidden="true"></i></span>' : ''}
             <span class="priority-dot priority-${Number(t.priority) || 3}" title="Prioridade ${Number(t.priority) || 3}"></span>
+            ${kanbanMoveButton(`tarefa #${Number(t.id)}`)}
         </div>
         <p class="kanban-card-title">${escHtml(t.name || '')}</p>
         ${categoryChips}
@@ -184,83 +219,184 @@ function kanbanTaskOwnerLabel(task) {
     return `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
 }
 
-function initKanbanDragDrop() {
-    let dragging = null;
+function kanbanLaneCards(lane) {
+    return [...lane.querySelectorAll('.kanban-card[data-kanban-key]:not([data-kanban-key=""])')];
+}
 
-    document.querySelectorAll('#ticketsKanban .kanban-card[draggable="true"]').forEach(card => {
-        card.addEventListener('dragstart', e => {
-            dragging = {
-                id: Number(card.dataset.kanbanTaskId || card.dataset.ticketId || 0),
-                type: card.dataset.kanbanTaskId ? 'task' : 'ticket',
-            };
-            if (dragging.type === 'task') card.dataset.kanbanJustDragged = '1';
-            card.classList.add('is-dragging');
-            e.dataTransfer.effectAllowed = 'move';
-        });
-        card.addEventListener('dragend', () => {
+function kanbanDropPosition(lane, card, clientY, header) {
+    const forceTop = Boolean(card.dataset.kanbanTaskId) && card.parentElement !== lane;
+    if (forceTop) return { lane, side: 'end', anchor: null, forceTop };
+
+    const cards = kanbanLaneCards(lane).filter(item => item !== card);
+    let start = 0;
+    let end = cards.length;
+    while (!header && start < end) {
+        const middle = Math.floor((start + end) / 2);
+        const rect = cards[middle].getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) end = middle;
+        else start = middle + 1;
+    }
+    const before = cards[start];
+    if (before) return { lane, side: 'before', anchor: before, header };
+    const last = cards.at(-1);
+    return { lane, side: last ? 'after' : 'end', anchor: last || null, header };
+}
+
+function kanbanScrollStep(pointer, start, end) {
+    if (pointer < start || pointer > end || end <= start) return 0;
+    const edge = Math.min(52, (end - start) / 3);
+    if (pointer < start + edge) return -Math.ceil(18 * (start + edge - pointer) / edge);
+    if (pointer > end - edge) return Math.ceil(18 * (pointer - end + edge) / edge);
+    return 0;
+}
+
+function initKanbanDragDrop(board) {
+    const surface = board.querySelector('.kanban-board');
+    let card = null;
+    let pointer = null;
+    let position = null;
+    let frame = 0;
+
+    function mark(next) {
+        if (position?.lane === next?.lane && position?.anchor === next?.anchor && position?.side === next?.side) return;
+        position?.lane.classList.remove('drag-over', 'kanban-drop-at-top');
+        position?.anchor?.classList.remove('kanban-drop-before', 'kanban-drop-after');
+        position = next;
+        if (!position) return;
+        position.lane.classList.add('drag-over');
+        if (position.anchor) position.anchor.classList.add(`kanban-drop-${position.side}`);
+        else position.lane.classList.add('kanban-drop-at-top');
+    }
+
+    function targetAt(x, y) {
+        const element = document.elementFromPoint(x, y);
+        const column = element?.closest('.kanban-column');
+        if (!surface.contains(column)) return null;
+        return kanbanDropPosition(column.querySelector('.kanban-swimlane'), card, y, element.closest('.kanban-column-header'));
+    }
+
+    function stop() {
+        cancelAnimationFrame(frame);
+        mark(null);
+        frame = 0;
+        pointer = null;
+        surface.classList.remove('is-dragging-card');
+        if (card) {
             card.classList.remove('is-dragging');
-            if (card.dataset.kanbanJustDragged === '1') {
-                setTimeout(() => { delete card.dataset.kanbanJustDragged; }, 0);
-            }
-            dragging = null;
-        });
-    });
+            const dragged = card;
+            setTimeout(() => { delete dragged.dataset.kanbanJustDragged; }, 0);
+        }
+        card = null;
+    }
 
-    document.querySelectorAll('#ticketsKanban .kanban-swimlane[data-droppable="true"]').forEach(lane => {
-        lane.addEventListener('dragover', e => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            lane.classList.add('drag-over');
-        });
-        lane.addEventListener('dragleave', () => lane.classList.remove('drag-over'));
-        lane.addEventListener('drop', e => {
-            e.preventDefault();
-            lane.classList.remove('drag-over');
-            if (!dragging || !dragging.id) return;
-            const newStatus = Number(lane.dataset.status);
-            if (!newStatus) return;
-            if (dragging.type === 'task') {
-                reorderKanbanTask(dragging.id, newStatus, kanbanTaskOrderForDrop(lane, dragging.id, e.clientY));
-            } else if (!DASHGLPI_IS_RESTRICTED_VIEW) {
-                updateTicketKanbanStatus(dragging.id, newStatus);
-            }
-        });
+    function updateDrag() {
+        frame = 0;
+        if (!card || !surface.isConnected) return stop();
+        if (!pointer) return;
+        const { x, y } = pointer;
+        const rect = board.getBoundingClientRect();
+        board.scrollLeft += kanbanScrollStep(x, rect.left, rect.left + board.clientWidth);
+        const next = targetAt(x, y);
+        if (next?.forceTop || next?.header) {
+            next.lane.scrollTop = 0;
+        } else if (next) {
+            const bounds = next.lane.getBoundingClientRect();
+            if (y >= bounds.top) next.lane.scrollTop += kanbanScrollStep(y, bounds.top, bounds.bottom);
+        }
+        mark(next?.header || next?.forceTop ? next : targetAt(x, y));
+        frame = requestAnimationFrame(updateDrag);
+    }
+
+    surface.addEventListener('dragstart', event => {
+        const source = event.target.closest('.kanban-card[draggable="true"]');
+        if (!source || kanbanMoveBusy || event.target.closest('button, a')) {
+            event.preventDefault();
+            return;
+        }
+        card = source;
+        card.dataset.kanbanJustDragged = '1';
+        card.classList.add('is-dragging');
+        surface.classList.add('is-dragging-card');
+        event.dataTransfer.setData('text/plain', card.dataset.kanbanKey);
+        event.dataTransfer.effectAllowed = 'move';
+    });
+    surface.addEventListener('dragend', stop);
+    surface.addEventListener('click', event => {
+        if (event.target.closest('[data-kanban-just-dragged]')) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    }, true);
+    surface.addEventListener('dragover', event => {
+        if (!card) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = event.target.closest('.kanban-column') ? 'move' : 'none';
+        pointer = { x: event.clientX, y: event.clientY };
+        if (!frame) frame = requestAnimationFrame(updateDrag);
+    });
+    surface.addEventListener('dragleave', event => {
+        if (board.contains(event.relatedTarget)) return;
+        const rect = board.getBoundingClientRect();
+        if (event.clientX > rect.left && event.clientX < rect.right && event.clientY > rect.top && event.clientY < rect.bottom) return;
+        pointer = null;
+        mark(null);
+    });
+    surface.addEventListener('drop', event => {
+        if (!card) return;
+        event.preventDefault();
+        const target = targetAt(event.clientX, event.clientY);
+        const source = card;
+        stop();
+        if (target) moveKanbanItem(source, target);
     });
 }
 
-function kanbanTaskOrderForDrop(lane, movedTaskId, clientY) {
-    const taskCards = [...lane.querySelectorAll('.kanban-task-card[data-kanban-task-id]:not(.is-dragging)')];
-    const afterElement = taskCards.reduce((closest, child) => {
-        const box = child.getBoundingClientRect();
-        const offset = clientY - box.top - box.height / 2;
-        if (offset < 0 && offset > closest.offset) {
-            return { offset, element: child };
-        }
-        return closest;
-    }, { offset: Number.NEGATIVE_INFINITY, element: null }).element;
-
-    const ids = taskCards
-        .map(card => Number(card.dataset.kanbanTaskId || 0))
-        .filter(id => id > 0 && id !== Number(movedTaskId));
-    const insertAt = afterElement
-        ? ids.indexOf(Number(afterElement.dataset.kanbanTaskId || 0))
-        : ids.length;
-    ids.splice(insertAt >= 0 ? insertAt : ids.length, 0, Number(movedTaskId));
-
-    return ids;
+function initKanbanMoveMenu(board) {
+    const dialog = board.querySelector('.kanban-move-dialog');
+    const form = dialog.querySelector('form');
+    let card = null;
+    board.querySelector('.kanban-board').addEventListener('click', event => {
+        const button = event.target.closest('[data-kanban-move]');
+        if (!button || kanbanMoveBusy) return;
+        card = button.closest('.kanban-card');
+        const lane = card.parentElement;
+        const cards = kanbanLaneCards(lane);
+        const index = cards.indexOf(card);
+        dialog.querySelector('h2').textContent = button.getAttribute('aria-label');
+        const destinations = [...board.querySelectorAll('.kanban-swimlane')].filter(target => target !== lane);
+        form.innerHTML = `
+            <button type="button" data-kanban-menu-side="before" ${index === 0 ? 'disabled' : ''}>Subir</button>
+            <button type="button" data-kanban-menu-side="after" ${index === cards.length - 1 ? 'disabled' : ''}>Descer</button>
+            ${destinations.map(target => {
+                const status = Number(target.dataset.status);
+                const column = KANBAN_COLUMNS.find(entry => entry.status === status);
+                return `<button type="button" data-kanban-menu-status="${status}">Mover para ${escHtml(column.label)}</button>`;
+            }).join('')}
+            <button type="submit">Cancelar</button>`;
+        dialog.showModal();
+    });
+    form.addEventListener('click', event => {
+        const button = event.target.closest('[data-kanban-menu-side], [data-kanban-menu-status]');
+        if (!button || !card) return;
+        const sourceLane = card.parentElement;
+        const side = button.dataset.kanbanMenuSide;
+        const cards = kanbanLaneCards(sourceLane);
+        const lane = side ? sourceLane : board.querySelector(`.kanban-swimlane[data-status="${button.dataset.kanbanMenuStatus}"]`);
+        const anchor = side ? cards[cards.indexOf(card) + (side === 'before' ? -1 : 1)] : null;
+        dialog.close();
+        moveKanbanItem(card, { lane, side: side || 'end', anchor }, true);
+    });
+    board.querySelector('[data-kanban-retry-position]').addEventListener('click', () => {
+        const move = kanbanMoveFeedback.retry;
+        if (move && !kanbanMoveBusy) runKanbanMove(move, true);
+    });
 }
 
 function initKanbanCardActions() {
-    document.querySelectorAll('#ticketsKanban [data-kanban-task-detail]').forEach(card => {
+    document.querySelectorAll('#ticketsKanban [data-kanban-task-id]').forEach(card => {
         card.addEventListener('click', event => {
-            if (event.target.closest('button, a')) return;
-            if (card.dataset.kanbanJustDragged === '1') return;
-            openKanbanTaskEditModal(Number(card.dataset.kanbanTaskDetail || 0));
-        });
-        card.addEventListener('keydown', event => {
-            if (event.key !== 'Enter' && event.key !== ' ') return;
-            event.preventDefault();
-            openKanbanTaskEditModal(Number(card.dataset.kanbanTaskDetail || 0));
+            if (event.target.closest('button:not([data-kanban-task-edit]), a')) return;
+            openKanbanTaskEditModal(Number(card.dataset.kanbanTaskId));
         });
     });
 
@@ -797,7 +933,6 @@ async function convertKanbanTask(form) {
 
     const unlock = lockKanbanTaskForm(form);
     setKanbanTaskFormStatus('Convertendo tarefa em chamado...');
-    let ticket;
     try {
         const data = await dashglpiPostForm(`${PLUGIN_ROOT}/ajax/kanban_tasks.php`, {
             action: 'convert_to_ticket',
@@ -805,23 +940,16 @@ async function convertKanbanTask(form) {
             revision: String(conversion.revision),
         }, 'Erro de conexão ao converter. Tente novamente para recuperar o chamado caso ele já tenha sido criado.');
         if (!data?.ok || !Number(data.ticket?.id)) throw new Error(data?.error || 'O GLPI não retornou o chamado da conversão. Tente novamente.');
-        ticket = data.ticket;
     } catch (error) {
         setKanbanTaskFormStatus(error.message, 'error');
+        return;
     } finally {
         unlock();
     }
-    if (!ticket) return;
 
     closeKanbanTaskCreateModal();
     DashState.kanbanTasksGlobal = (DashState.kanbanTasksGlobal || []).filter(task => Number(task.id) !== taskId);
-    const result = document.getElementById('kanbanConversionResult');
-    const message = document.getElementById('kanbanConversionMessage');
-    const link = document.getElementById('kanbanConversionTicket');
-    message.textContent = `Chamado #${Number(ticket.id)} criado.`;
-    link.href = ticket.url || `ticket.php?ticket_id=${Number(ticket.id)}`;
-    result.hidden = false;
-    link.focus();
+    document.getElementById('ticketsKanbanSearch')?.focus({ preventScroll: true });
     renderKanbanBoard();
     await loadTicketLists();
 }
@@ -871,48 +999,99 @@ async function updateKanbanTaskStatus(taskId, newStatus) {
     }
 }
 
-async function reorderKanbanTask(taskId, newStatus, orderedIds) {
+function renderKanbanMoveFeedback() {
+    const feedback = document.querySelector('#ticketsKanban .kanban-move-feedback');
+    if (!feedback) return;
+    const { message, error, retry } = kanbanMoveFeedback;
+    feedback.hidden = !message;
+    feedback.classList.toggle('is-error', error);
+    feedback.classList.toggle('kanban-move-announcement', !error && !kanbanMoveBusy);
+    feedback.querySelector('[role="status"]').textContent = message;
+    const button = feedback.querySelector('button');
+    button.hidden = !retry;
+    button.disabled = kanbanMoveBusy;
+}
+
+function setKanbanMoveFeedback(message, error = false, retry = null) {
+    kanbanMoveFeedback = { message, error, retry };
+    renderKanbanMoveFeedback();
+}
+
+function moveKanbanItem(card, { lane, side, anchor }, restoreFocus = false) {
+    if (kanbanMoveBusy || !lane) return;
+    const key = card.dataset.kanbanKey;
+    const [type, id] = key.split(':');
+    const from = Number(card.parentElement.dataset.status);
+    const status = Number(lane.dataset.status);
+    if (from === status) {
+        const cards = kanbanLaneCards(lane);
+        const index = cards.indexOf(card);
+        const remaining = cards.filter(item => item !== card);
+        const newIndex = anchor ? remaining.indexOf(anchor) + Number(side === 'after') : remaining.length;
+        if (index === newIndex) return;
+    }
+    const [anchorType, anchorId] = anchor?.dataset.kanbanKey.split(':') || [];
+    const move = { key, restoreFocus, fields: {
+        action: 'place', item_type: type, item_id: id, from_status: from, status, side,
+        ...(anchor ? { anchor_type: anchorType, anchor_id: anchorId } : {}),
+    } };
+
+    if (type === 'ticket' && from !== status && [5, 6].includes(status)) {
+        openTicketDetailModal(Number(id), {
+            inline: true, attendanceStatus: status, kanbanFromStatus: from,
+            trigger: card.querySelector('[data-kanban-move]'),
+            onStatusSaved: async savedStatus => {
+                if (savedStatus !== status) return false;
+                const placed = await runKanbanMove(move, true);
+                return { error: !placed && 'O status foi alterado. Feche o chamado para tentar salvar a posição no Kanban.' };
+            },
+        });
+        return;
+    }
+    runKanbanMove(move);
+}
+
+async function runKanbanMove(move, statusConfirmed = false) {
+    const { fields, key, restoreFocus } = move;
+    const ticketTransition = fields.item_type === 'ticket' && fields.from_status !== fields.status;
+    kanbanMoveBusy = true;
+    setKanbanMoveFeedback('Salvando posição…');
     try {
-        const data = await dashglpiPostForm(`${PLUGIN_ROOT}/ajax/kanban_tasks.php`, {
-            action: 'reorder',
-            task_id: String(taskId),
-            status: String(newStatus),
-            ordered_ids: JSON.stringify(orderedIds || []),
-        }, 'Erro de conexão ao reordenar tarefa.');
-        if (!data.ok) throw new Error(data.error || 'Não foi possível reordenar a tarefa.');
-        await loadKanbanTasks();
-        renderKanbanBoard();
+        if (ticketTransition && !statusConfirmed) {
+            const update = await dashglpiAttendanceQuickUpdate(Number(fields.item_id), {
+                action: 'update_status',
+                status: fields.status,
+            }, fields.from_status);
+            if (!update.ok) throw new Error(update.error || 'Não foi possível mover o chamado.');
+            statusConfirmed = true;
+        }
+        const result = await dashglpiPostForm(`${PLUGIN_ROOT}/ajax/kanban_tasks.php`, fields, 'Erro de conexão ao salvar a posição.');
+        if (!result?.ok) throw new Error(result?.error || 'Não foi possível salvar a posição.');
+        await loadTicketLists();
+        setKanbanMoveFeedback('Posição salva.');
+        const card = document.querySelector(`#ticketsKanban [data-kanban-key="${key}"]`);
+        if (card?.getClientRects().length) {
+            card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            if (restoreFocus && !document.querySelector('#ticketDetailModal.active')) {
+                card.querySelector('[data-kanban-move]')?.focus({ preventScroll: true });
+            }
+        }
+        return true;
     } catch (error) {
-        await loadKanbanTasks();
-        renderKanbanBoard();
-        alert(error.message);
+        await loadTicketLists();
+        if (ticketTransition && statusConfirmed) {
+            setKanbanMoveFeedback(`O status foi alterado no GLPI. ${error.message}`, true, move);
+        } else {
+            setKanbanMoveFeedback(error.message, true);
+        }
+        return false;
+    } finally {
+        kanbanMoveBusy = false;
+        renderKanbanMoveFeedback();
     }
 }
 
 document.addEventListener('DOMContentLoaded', initKanbanTaskModal);
-
-async function updateTicketKanbanStatus(ticketId, newStatus) {
-    if ([4, 5, 6].includes(newStatus)) {
-        await openTicketDetailModal(ticketId, { attendanceStatus: newStatus });
-        return;
-    }
-    try {
-        const data = await dashglpiAttendanceQuickUpdate(ticketId, {
-            action: 'update_status',
-            status: newStatus,
-        });
-        if (data.ok) {
-            await loadTicketLists();
-        } else {
-            // Ressincroniza o board: se o chamado não existe mais (card obsoleto vindo de
-            // cache de borda em aba antiga), recarregar faz o card fantasma sumir.
-            await loadTicketLists();
-            alert('Erro ao mover chamado: ' + (data.error || 'Desconhecido') + '\nA lista foi atualizada.');
-        }
-    } catch {
-        alert('Erro de conexão ao mover chamado.');
-    }
-}
 
 async function takeKanbanTicket(ticketId) {
     const userId = (typeof DASHGLPI_CURRENT_USER_ID !== 'undefined') ? DASHGLPI_CURRENT_USER_ID : 0;

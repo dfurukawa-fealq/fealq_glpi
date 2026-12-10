@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dashglpi-static-v4-attendance';
+const CACHE_NAME = 'dashglpi-static-v5-kanban';
 const STATIC_PATHS = [
     'manifest.webmanifest',
     'pwa-icons/icon-192.svg',

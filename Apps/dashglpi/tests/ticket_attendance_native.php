@@ -13,7 +13,7 @@ if ($DB->dbdefault !== 'attendance_test' || $DB->dbhost !== 'localhost:/test/soc
     throw new RuntimeException('A base não é a base descartável de teste.');
 }
 require __DIR__ . '/../inc/ticket_attendance_bridge.php';
-require __DIR__ . '/../ajax/admin_bridge_common.php';
+require_once __DIR__ . '/../ajax/admin_bridge_common.php';
 $CFG_GLPI['use_notifications'] = 0;
 Session::initVars();
 $_SESSION['glpiID'] = 2;
@@ -109,10 +109,20 @@ check($reloaded['name']==='Novo título' && (int)$reloaded['urgency']===4, 'Prop
 check((int)$reloaded['priority'] === Ticket::computePriority(4, 3), 'Prioridade segue a matriz nativa');
 denied(fn()=>mutate_as(2,4,$tid,['action'=>'update_properties','changes'=>['entities_id'=>$fixtures['child']]],'dashglpi_attendance_update'), 'Campo fora da allowlist é rejeitado', 422);
 denied(fn()=>mutate_as(2,4,$tid,['action'=>'actor','operation'=>'add','role'=>'requester','itemtype'=>'User','items_id'=>$fixtures['outsider']],'dashglpi_attendance_update'), 'Inclusão de ator de outra entidade é rejeitada', 403);
-denied(fn()=>mutate_as(2,4,$tid,['action'=>'update_status','status'=>4],'dashglpi_attendance_update'), 'Pendência sem motivo é rejeitada', 422);
+$followupScope = ['itemtype' => 'Ticket', 'items_id' => $tid];
+$followupsBefore = $DB->request(['COUNT' => 'total', 'FROM' => 'glpi_itilfollowups', 'WHERE' => $followupScope])->current()['total'];
+denied(fn()=>mutate_as($requester,1,$tid,['action'=>'update_status','status'=>4],'dashglpi_attendance_update'), 'Mover para Pendente exige permissão de status', 403);
+denied(fn()=>mutate_as(2,4,$tid,['action'=>'update_status','status'=>4,'revision'=>$current['revision']],'dashglpi_attendance_update'), 'Mover para Pendente rejeita revisão desatualizada', 409);
+denied(fn()=>mutate_as(2,4,$tid,['action'=>'update_status','status'=>4,'pendingreasons_id'=>1],'dashglpi_attendance_update'), 'Tipo de pendência exige motivo', 422);
+mutate_as(2,4,$tid,['action'=>'update_status','status'=>4],'dashglpi_attendance_update');
+$pending = actor_call(2,4,$tid,fn($p,$t)=>dashglpi_attendance_detail($t));
+check((int)$pending['status']===Ticket::WAITING, 'Pendência sem motivo é persistida pelo GLPI');
+check($DB->request(['COUNT' => 'total', 'FROM' => 'glpi_itilfollowups', 'WHERE' => $followupScope])->current()['total'] == $followupsBefore, 'Pendência sem motivo não cria acompanhamento');
+mutate_as(2,4,$tid,['action'=>'update_status','status'=>2],'dashglpi_attendance_update');
 mutate_as(2,4,$tid,['action'=>'update_status','status'=>4,'reason'=>'Aguardando retorno para teste'],'dashglpi_attendance_update');
 $pending = actor_call(2,4,$tid,fn($p,$t)=>dashglpi_attendance_detail($t));
 check((int)$pending['status']===Ticket::WAITING, 'Pendência e justificativa são persistidas pelo GLPI');
+check($DB->request(['COUNT' => 'total', 'FROM' => 'glpi_itilfollowups', 'WHERE' => $followupScope])->current()['total'] == $followupsBefore + 1, 'Motivo preenchido cria um acompanhamento');
 mutate_as(2,4,$tid,['action'=>'update_status','status'=>2],'dashglpi_attendance_update');
 $planned = mutate_as($tech,6,$tid,['content'=>'Retorno planejado','users_id_tech'=>$tech,'begin'=>'2026-09-10 14:00:00','end'=>'2026-09-10 14:30:00'],fn($t,$p)=>dashglpi_attendance_add_event($t,$p,'task'));
 $plannedRow = $DB->request(['FROM'=>'glpi_tickettasks','WHERE'=>['id'=>$planned['event']['id']]])->current();

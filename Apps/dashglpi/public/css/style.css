@@ -5630,6 +5630,150 @@ body.menu-closed #ticketsKanbanSection .kanban-column,
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
 }
 
+.kanban-board.is-dragging-card .kanban-card {
+    transform: none;
+    animation: none;
+}
+
+.kanban-card.kanban-drop-before,
+.kanban-card.kanban-drop-after,
+.kanban-swimlane.kanban-drop-at-top {
+    position: relative;
+}
+
+.kanban-drop-before::before,
+.kanban-drop-after::after,
+.kanban-drop-at-top::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    inset-inline: 1px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--primary);
+    pointer-events: none;
+}
+
+.kanban-drop-before::before { top: -5px; }
+.kanban-drop-after::after { bottom: -5px; }
+.kanban-drop-at-top::before { top: 2px; inset-inline: 6px; }
+
+.kanban-move-button,
+.kanban-task-detail-button {
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+}
+
+.kanban-task-detail-button {
+    padding: 2px 0;
+}
+
+.kanban-move-button {
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    width: 26px;
+    height: 26px;
+    color: var(--text-sec);
+    font-size: 0.78rem;
+}
+
+.kanban-move-button:hover,
+.kanban-task-detail-button:hover {
+    color: var(--primary);
+    background: var(--glass-bg-hover);
+}
+
+.kanban-move-button:focus-visible,
+.kanban-task-detail-button:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+    .kanban-move-button {
+        width: 40px;
+        height: 40px;
+    }
+}
+
+.kanban-move-dialog {
+    width: min(320px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    padding: 16px;
+    border: 1px solid var(--glass-border);
+    border-radius: 12px;
+    color: var(--text-main);
+    background: var(--control-menu-bg);
+}
+
+.kanban-move-dialog::backdrop {
+    background: rgb(15 23 42 / 46%);
+}
+
+.kanban-move-dialog h2 {
+    margin: 0 0 12px;
+    font-size: 1rem;
+}
+
+.kanban-move-dialog form {
+    display: grid;
+    gap: 6px;
+}
+
+.kanban-move-dialog button,
+.kanban-move-feedback button {
+    padding: 6px 10px;
+    border: 1px solid var(--glass-border);
+    border-radius: 6px;
+    background: var(--glass-bg-hover);
+    color: inherit;
+    text-align: left;
+}
+
+.kanban-move-dialog button:not(:disabled):hover,
+.kanban-move-feedback button:not(:disabled):hover {
+    border-color: var(--primary);
+}
+
+.kanban-move-dialog button:disabled {
+    opacity: 0.5;
+}
+
+.kanban-move-feedback {
+    position: fixed;
+    z-index: 25;
+    left: 50%;
+    bottom: 18px;
+    width: max-content;
+    max-width: calc(100vw - 24px);
+    transform: translateX(-50%);
+    padding: 8px 12px;
+    border: 1px solid var(--glass-border);
+    border-radius: 8px;
+    background: var(--control-menu-bg);
+    color: var(--text-main);
+    box-shadow: 0 4px 18px rgb(15 23 42 / 22%);
+}
+
+.kanban-move-feedback.is-error {
+    border-color: #ef4444;
+}
+
+.kanban-move-feedback button {
+    margin-inline-start: 6px;
+}
+
+.kanban-move-announcement {
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+    overflow: hidden;
+}
+
 .kanban-card.is-locked {
     cursor: default;
     border-style: dashed;
@@ -9064,6 +9208,10 @@ body.ticket-page #attendanceExpand {
     align-items: center;
 }
 
+#ticketDetailModal.is-operator .ticket-detail-meta-item:nth-child(-n + 2) {
+    grid-column: 1 / -1;
+}
+
 #ticketDetailModal.is-operator .ticket-detail-meta-item span {
     margin: 0;
     text-align: right;
@@ -9587,14 +9735,6 @@ body.light-mode .dash-modal-card {
 
 .kanban-task-confirm-dialog .kanban-task-modal-actions {
     padding-top: 20px;
-}
-
-.kanban-conversion-result:not([hidden]) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-    margin-bottom: 12px;
 }
 
 @media (max-width: 520px) {

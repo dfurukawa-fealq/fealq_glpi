@@ -4,6 +4,7 @@ require_once __DIR__ . '/../inc/bootstrap.php';
 require_once __DIR__ . '/../inc/ajax_endpoint.php';
 require_once __DIR__ . '/../inc/glpi_admin.php';
 require_once __DIR__ . '/../inc/kanban_tasks.php';
+require_once __DIR__ . '/../inc/kanban_order.php';
 
 dashglpi_require_auth();
 dashglpi_assert_page_access('tickets');
@@ -23,6 +24,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
 dashglpi_ajax_bridge_endpoint('kanban_tasks', static function (): array {
     $action = (string) ($_POST['action'] ?? '');
+
+    if ($action === 'place') {
+        return dashglpi_kanban_place_item($_POST);
+    }
 
     if ($action === 'create') {
         return ['task' => dashglpi_kanban_task_create($_POST)];

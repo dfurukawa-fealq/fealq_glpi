@@ -263,7 +263,8 @@ class PluginDashglpiDashboard
         }
         unset($row);
 
-        return $rows;
+        require_once __DIR__ . '/kanban_order.php';
+        return dashglpi_kanban_with_positions($rows, 'ticket');
     }
 
     public static function getTicketFilterCatalog(): array

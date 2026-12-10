@@ -76,6 +76,7 @@ function closeTicketDetailModal() {
         return;
     }
     DashAttendance.generation++;
+    DashAttendance.onStatusSaved = null;
     modal.classList.remove('active');
     modal.setAttribute('aria-hidden', 'true');
     modal.querySelectorAll('.ticket-create-combobox-options:not([hidden]), .attendance-actor-options:not([hidden])').forEach(box => { box.hidden = true; });
@@ -299,6 +300,7 @@ async function openTicketDetailModal(ticketId, options = {}) {
     const hidden = document.getElementById('ticketDetailTicketId');
     if (!modal || !hidden || !ticketId || !DashAttendance.canClose()) return;
     DashAttendance.reset(ticketId, options.trigger);
+    const generation = DashAttendance.generation;
 
     // Problema/Manutenção abrem o mesmo modal em modo somente leitura
     // (PLAN-20260709-019, Fase D / Decisão 3).
@@ -356,7 +358,13 @@ async function openTicketDetailModal(ticketId, options = {}) {
         ]);
     }
 
-    if (Number(DashAttendance.ticket?.id) !== ticketId && !isReadonlyType) return;
+    if (!DashAttendance.isCurrent(generation, ticketId) || (Number(DashAttendance.ticket?.id) !== ticketId && !isReadonlyType)) return;
+    if (options.kanbanFromStatus && Number(DashAttendance.ticket?.status) !== options.kanbanFromStatus) {
+        DashAttendance.status('followupStatus', 'O chamado mudou de coluna. O Kanban foi atualizado.', 'error');
+        await loadTicketLists();
+        return;
+    }
+    DashAttendance.onStatusSaved = options.onStatusSaved || null;
     if (options.attendanceStatus) DashAttendance.focusStatus(Number(options.attendanceStatus));
     else focusTicketDetailSection(options.focus);
 }
